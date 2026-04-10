@@ -13,6 +13,7 @@ defmodule MoyaDbBalancer.Application do
     children = [
       {Cluster.Supervisor, [topologies, [name: MoyaDbBalancer.ClusterSupervisor]]},
       {MoyaDbBalancer.NodeSelector, []},
+      {MoyaDbBalancer.Metrics, []},
       {MoyaDbBalancer.HotLoader, []},
       {Plug.Cowboy, scheme: :http, plug: MoyaDbBalancer.HttpRouter, options: [port: http_port]}
     ]
