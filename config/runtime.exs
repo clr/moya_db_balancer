@@ -10,6 +10,9 @@ if config_env() == :prod do
 
   config :moya_db_balancer,
     http_port: http_port,
+    cluster_hosts: cluster_hosts,
+    backend: MoyaDbBalancer.Backends.MoyaDbRpc,
+    remote_handler: {MoyaDB.API, :handle_request},
     cluster_topologies: [
       moya_db_nodes: [
         strategy: Cluster.Strategy.Epmd,

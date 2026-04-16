@@ -32,57 +32,47 @@ defmodule MoyaDbBalancer.HttpRouter do
   end
 
   match _ do
-    {:ok, raw_body, conn} = read_body(conn)
+    case read_full_body(conn) do
+      {:ok, raw_body, conn} ->
+        MoyaDbBalancer.Metrics.record_inbound()
 
-    MoyaDbBalancer.Metrics.record_inbound()
+        request = %{
+          method: conn.method,
+          path: conn.request_path,
+          query: conn.query_string,
+          headers: conn.req_headers,
+          raw_body: raw_body
+        }
 
-    request = %{
-      method: conn.method,
-      path: conn.request_path,
-      query: conn.query_string,
-      headers: conn.req_headers,
-      raw_body: raw_body,
-      body: parse_body(raw_body, conn)
-    }
+        case MoyaDbBalancer.dispatch(request) do
+          {:ok, %{status: status, headers: headers, body: body}} ->
+            MoyaDbBalancer.Metrics.record_response(status)
 
-    case MoyaDbBalancer.call_remote(request) do
-      {:ok, %{status: status, headers: headers, body: body}} ->
-        MoyaDbBalancer.Metrics.record_response(status)
+            conn
+            |> put_resp_headers(headers)
+            |> send_resp(status, encode_body(body))
 
-        conn
-        |> put_resp_headers(headers)
-        |> send_resp(status, encode_body(body))
+          {:error, :no_nodes_available} ->
+            MoyaDbBalancer.Metrics.record_response(503)
 
-      {:error, :no_nodes_available} ->
-        MoyaDbBalancer.Metrics.record_response(503)
+            conn
+            |> put_resp_content_type("application/json")
+            |> send_resp(503, Json.encode!(%{error: "no moya_db nodes are currently connected"}))
 
-        conn
-        |> put_resp_content_type("application/json")
-        |> send_resp(503, Json.encode!(%{error: "no moya_db nodes are currently connected"}))
+          {:error, reason} ->
+            MoyaDbBalancer.Metrics.record_response(502)
 
-      {:error, reason} ->
-        MoyaDbBalancer.Metrics.record_response(502)
-
-        conn
-        |> put_resp_content_type("application/json")
-        |> send_resp(502, Json.encode!(%{error: inspect(reason)}))
-    end
-  end
-
-  defp parse_body(raw_body, conn) do
-    case get_req_header(conn, "content-type") do
-      [content_type | _] ->
-        if is_binary(raw_body) and String.contains?(content_type, "application/json") do
-          case Jason.decode(raw_body) do
-            {:ok, decoded} -> decoded
-            _ -> raw_body
-          end
-        else
-          raw_body
+            conn
+            |> put_resp_content_type("application/json")
+            |> send_resp(502, Json.encode!(%{error: inspect(reason)}))
         end
 
-      _ ->
-        raw_body
+      {:error, reason, conn} ->
+        MoyaDbBalancer.Metrics.record_response(400)
+
+        conn
+        |> put_resp_content_type("application/json")
+        |> send_resp(400, Json.encode!(%{error: "failed to read request body", reason: inspect(reason)}))
     end
   end
 
@@ -94,5 +84,18 @@ defmodule MoyaDbBalancer.HttpRouter do
       {k, v}, acc when is_binary(k) and is_binary(v) -> put_resp_header(acc, k, v)
       _, acc -> acc
     end)
+  end
+
+  defp read_full_body(conn, acc \\ []) do
+    case read_body(conn) do
+      {:ok, chunk, conn} ->
+        {:ok, IO.iodata_to_binary(Enum.reverse([chunk | acc])), conn}
+
+      {:more, chunk, conn} ->
+        read_full_body(conn, [chunk | acc])
+
+      {:error, reason} ->
+        {:error, reason, conn}
+    end
   end
 end
