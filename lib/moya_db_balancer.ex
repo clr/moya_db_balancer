@@ -1,33 +1,44 @@
 defmodule MoyaDbBalancer do
   @moduledoc """
-  Utility functions for selecting and calling connected moya_db nodes.
+  Utility functions for dispatching proxy requests to configured backends.
   """
 
-  alias MoyaDbBalancer.NodeSelector
+  @type proxy_request :: %{
+          method: binary(),
+          path: binary(),
+          query: binary(),
+          headers: [{binary(), binary()}],
+          raw_body: binary()
+        }
 
-  @spec call_remote(map()) :: {:ok, map()} | {:error, term()}
-  def call_remote(request) do
-    with {:ok, node} <- NodeSelector.next_node(),
-         {module, function} <- Application.fetch_env!(:moya_db_balancer, :remote_handler),
-         response <- :rpc.call(node, module, function, [request], 10_000) do
-      normalize_response(response)
-    else
-      {:error, _reason} = error -> error
-      {:badrpc, reason} -> {:error, reason}
-      other -> {:ok, %{status: 200, body: %{result: other}}}
+  @type proxy_response :: %{
+          status: integer(),
+          headers: [{binary(), binary()}],
+          body: term()
+        }
+
+  @spec dispatch(proxy_request()) :: {:ok, proxy_response()} | {:error, term()}
+  def dispatch(request) do
+    backend().handle_request(request)
+  end
+
+  defp backend do
+    case Application.get_env(:moya_db_balancer, :backend, MoyaDbBalancer.Backends.MoyaDbRpc) do
+      module when is_atom(module) -> module
+      other -> raise ArgumentError, "invalid :backend config: #{inspect(other)}"
     end
   end
 
-  defp normalize_response(%{status: status, body: body}) when is_integer(status) do
-    {:ok, %{status: status, body: body}}
-  end
-
-  defp normalize_response(other), do: {:ok, %{status: 200, body: %{result: other}}}
-
   @spec connected_moya_db_nodes() :: [node()]
   def connected_moya_db_nodes do
+    configured_hosts =
+      :moya_db_balancer
+      |> Application.get_env(:cluster_hosts, [])
+      |> MapSet.new()
+
     [Node.self() | Node.list()]
     |> Enum.uniq()
-    |> Enum.filter(fn node -> String.contains?(Atom.to_string(node), "moya_db") end)
+    |> Enum.reject(&(&1 == Node.self()))
+    |> Enum.filter(&MapSet.member?(configured_hosts, &1))
   end
 end
